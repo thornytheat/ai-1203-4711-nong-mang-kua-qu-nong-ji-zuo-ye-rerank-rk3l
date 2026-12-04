@@ -1,0 +1,12 @@
+{
+  "county_name": "曹南县农机作业联合社",
+  "plan_date": "2026-06-05",
+  "total_machine_slots": 14,
+  "total_subsidy_mu": "1200.00",
+  "townships": [
+    {"township_id": "dongguan", "township_name": "东关镇", "weight": "0.31", "requested_slots": 5},
+    {"township_id": "liulin", "township_name": "柳林乡", "weight": "0.26", "requested_slots": 4},
+    {"township_id": "datun", "township_name": "大屯镇", "weight": "0.24", "requested_slots": 3},
+    {"township_id": "wali", "township_name": "洼里乡", "weight": "0.19", "requested_slots": 3}
+  ]
+}

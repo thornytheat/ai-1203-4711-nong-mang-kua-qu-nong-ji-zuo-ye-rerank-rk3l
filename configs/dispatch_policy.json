@@ -1,0 +1,50 @@
+{
+  "policy_version": "harvest-policy-2026.06-r1",
+  "window_version": "wheat-maturation-2026-w23",
+  "code_version": "1.0.0",
+  "cutoff_timestamp": "2026-06-05T00:00:00+08:00",
+  "valid_window_bounds": {
+    "earliest": "2026-06-01T00:00:00+08:00",
+    "latest": "2026-06-25T00:00:00+08:00"
+  },
+  "route_cost": {
+    "road_detour_factor": 1.28,
+    "diesel_price_cny_per_l": "7.45",
+    "toll_cny_per_km_cross_county": "0.55",
+    "avg_speed_kmh": 38.0,
+    "delay_prior_weight": 0.35
+  },
+  "noshow_calibration": {
+    "calibration_version": "cal-20260605-v1",
+    "default_temperature": 1.85,
+    "ood_distance_threshold": 3.4,
+    "ood_energy_threshold": 1.25,
+    "accept_risk_threshold": 0.42,
+    "ece_bins": 8
+  },
+  "ranking": {
+    "rrf_k": 30,
+    "fusion_weights": {
+      "window_urgency": 0.42,
+      "route_economy": 0.28,
+      "reliability": 0.30
+    },
+    "ips_decay_exponent": 0.72,
+    "ips_min_propensity": 0.12
+  },
+  "fleet_mix": {
+    "top_k": 8,
+    "diversity_lambda": 0.68,
+    "consecutive_same_type_penalty": 0.18,
+    "min_type_floor": {
+      "combine_harvester": 2,
+      "grain_dryer": 1,
+      "grain_hauler": 1
+    }
+  },
+  "county_balance": {
+    "total_machine_slots": 14,
+    "total_subsidy_mu": "1200.00",
+    "subsidy_quantum": "0.01"
+  }
+}

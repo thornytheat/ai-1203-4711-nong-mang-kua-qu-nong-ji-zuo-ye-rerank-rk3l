@@ -1,0 +1,56 @@
+{
+  "catalog_version": "fleet-spec-2026.06",
+  "machine_types": {
+    "combine_harvester": {
+      "label": "谷物联合收割机",
+      "fuel_l_per_km": 0.42,
+      "work_mu_per_hour": 14.5,
+      "base_fee_cny_per_mu": "68.50",
+      "max_daily_hours": 16.0
+    },
+    "grain_dryer": {
+      "label": "移动式粮食烘干车",
+      "fuel_l_per_km": 0.36,
+      "work_mu_per_hour": 22.0,
+      "base_fee_cny_per_mu": "34.20",
+      "max_daily_hours": 18.0
+    },
+    "grain_hauler": {
+      "label": "田间转运运粮车",
+      "fuel_l_per_km": 0.29,
+      "work_mu_per_hour": 26.0,
+      "base_fee_cny_per_mu": "21.80",
+      "max_daily_hours": 16.0
+    }
+  },
+  "townships": {
+    "dongguan": {
+      "name": "东关镇",
+      "lat": 34.8125,
+      "lon": 115.6210,
+      "urgency_weight": "0.31",
+      "wheat_mu": "460.00"
+    },
+    "liulin": {
+      "name": "柳林乡",
+      "lat": 34.7640,
+      "lon": 115.7025,
+      "urgency_weight": "0.26",
+      "wheat_mu": "385.00"
+    },
+    "datun": {
+      "name": "大屯镇",
+      "lat": 34.8890,
+      "lon": 115.5430,
+      "urgency_weight": "0.24",
+      "wheat_mu": "340.00"
+    },
+    "wali": {
+      "name": "洼里乡",
+      "lat": 34.7310,
+      "lon": 115.5080,
+      "urgency_weight": "0.19",
+      "wheat_mu": "275.00"
+    }
+  }
+}

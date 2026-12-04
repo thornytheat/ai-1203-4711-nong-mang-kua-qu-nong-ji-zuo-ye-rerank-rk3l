@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "farm-machinery-rerank"
+version = "1.0.0"
+description = "县域农忙跨区农机作业精排重排、爽约校准与配额守恒调度引擎"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+farm-machinery-rerank = "farm_machinery_rerank.cli:main"
