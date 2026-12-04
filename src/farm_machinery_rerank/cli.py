@@ -44,6 +44,19 @@ def build_argument_parser() -> argparse.ArgumentParser:
     policy_cmd.add_argument("--diversity-lambda", type=float, help="覆盖多样性重排权重")
     policy_cmd.add_argument("--total-slots", type=int, help="覆盖县域总台次预算")
 
+    barrier_cmd = subparsers.add_parser("barrier", help="登记高危爽约禁入通知（幂等）")
+    barrier_cmd.add_argument("--notification-id", required=True, help="禁入通知唯一编号")
+    barrier_cmd.add_argument("--crew-id", required=True, help="被禁入机队编号")
+    barrier_cmd.add_argument("--reason", help="禁入原因")
+    barrier_cmd.add_argument("--effective-at", help="禁人生效时间（ISO-8601，默认当前 UTC）")
+    barrier_cmd.add_argument("--source-order-id", help="触发禁入的来源派单号")
+
+    reinstate_cmd = subparsers.add_parser("reinstate", help="登记解封记录并裁决资格恢复")
+    reinstate_cmd.add_argument("--reinstatement-id", required=True, help="解封记录唯一编号")
+    reinstate_cmd.add_argument("--crew-id", required=True, help="被解封机队编号")
+    reinstate_cmd.add_argument("--reason", help="解封原因")
+    reinstate_cmd.add_argument("--effective-at", help="解封生效时间（ISO-8601，默认当前 UTC）")
+
     export_cmd = subparsers.add_parser("export", help="原子导出指定台账批次快照")
     export_cmd.add_argument("--run-id", type=int, required=True, help="台账运行编号")
     export_cmd.add_argument("--output", required=True, help="输出 JSON 文件路径")
@@ -112,6 +125,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             temperature_override=args.temperature,
             diversity_lambda=args.diversity_lambda,
             total_machine_slots=args.total_slots,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "barrier":
+        result = pipeline.submit_barrier_notice(
+            {
+                "notification_id": args.notification_id,
+                "crew_id": args.crew_id,
+                "reason": args.reason,
+                "effective_at": args.effective_at,
+                "source_order_id": args.source_order_id,
+            }
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "reinstate":
+        result = pipeline.submit_reinstatement(
+            {
+                "reinstatement_id": args.reinstatement_id,
+                "crew_id": args.crew_id,
+                "reason": args.reason,
+                "effective_at": args.effective_at,
+            }
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0

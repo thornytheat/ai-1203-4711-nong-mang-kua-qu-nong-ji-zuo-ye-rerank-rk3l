@@ -118,3 +118,5 @@ class RankingBatchResult:
     ranked_candidates: tuple[RankedDispatchCandidate, ...]
     excluded_ood_order_ids: tuple[str, ...]
     metrics: RankingMetricsReport
+    blocked_order_ids: tuple[str, ...] = ()
+    eligible_order_ids: tuple[str, ...] = ()

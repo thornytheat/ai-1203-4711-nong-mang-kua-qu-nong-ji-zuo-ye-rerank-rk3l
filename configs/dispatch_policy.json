@@ -42,6 +42,11 @@
       "grain_hauler": 1
     }
   },
+  "barrier_guard": {
+    "auto_barrier_high_risk": true,
+    "require_fleet_type_floor": true,
+    "roster_gap_conservative_hold": true
+  },
   "county_balance": {
     "total_machine_slots": 14,
     "total_subsidy_mu": "1200.00",

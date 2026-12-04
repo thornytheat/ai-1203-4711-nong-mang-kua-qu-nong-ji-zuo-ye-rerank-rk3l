@@ -18,10 +18,21 @@ DEFAULT_PIPELINE_DAG: dict[str, tuple[str, ...]] = {
     "harvest_task_intake": (),
     "route_cost_estimator": ("harvest_task_intake",),
     "noshow_calibrator": ("harvest_task_intake", "route_cost_estimator"),
-    "crop_window_ranker": ("harvest_task_intake", "route_cost_estimator", "noshow_calibrator"),
+    "dispatch_barrier_guard": ("harvest_task_intake", "noshow_calibrator"),
+    "crop_window_ranker": (
+        "harvest_task_intake",
+        "route_cost_estimator",
+        "noshow_calibrator",
+        "dispatch_barrier_guard",
+    ),
     "fleet_mix_reranker": ("crop_window_ranker",),
     "county_balance_guard": ("harvest_task_intake", "fleet_mix_reranker"),
-    "tractor_dispatch_log": ("noshow_calibrator", "fleet_mix_reranker", "county_balance_guard"),
+    "tractor_dispatch_log": (
+        "noshow_calibrator",
+        "dispatch_barrier_guard",
+        "fleet_mix_reranker",
+        "county_balance_guard",
+    ),
 }
 
 

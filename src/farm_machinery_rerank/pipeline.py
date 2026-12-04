@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Sequence
@@ -18,6 +18,15 @@ from farm_machinery_rerank.county_balance_guard import (
 from farm_machinery_rerank.crop_window_ranker import (
     CropWindowRankerService,
     RankerConfig,
+)
+from farm_machinery_rerank.dispatch_barrier_guard import (
+    BARRIER_SOURCE_MANUAL_NOTICE,
+    BarrierConfig,
+    BarrierNotification,
+    DispatchBarrierGuardService,
+    DispatchBarrierReport,
+    ReinstatementRecord,
+    parse_operator_roster,
 )
 from farm_machinery_rerank.fleet_mix_reranker import (
     DEFAULT_PIPELINE_DAG,
@@ -54,6 +63,7 @@ class FarmMachineryDispatchPipeline:
         self._intake = self._build_intake_service()
         self._route_estimator = self._build_route_estimator()
         self._calibrator = self._build_calibrator()
+        self._barrier_guard = self._build_barrier_guard()
         self._ranker = self._build_ranker()
         self._fleet_reranker = self._build_fleet_reranker()
         self._balance_guard = CountyBalanceGuardService(
@@ -140,6 +150,17 @@ class FarmMachineryDispatchPipeline:
             },
         )
         return FleetMixRerankerService(config)
+
+    def _build_barrier_guard(self) -> DispatchBarrierGuardService:
+        barrier_cfg = self._settings.policy_data.get("barrier_guard", {})
+        config = BarrierConfig(
+            auto_barrier_high_risk=bool(barrier_cfg.get("auto_barrier_high_risk", True)),
+            require_fleet_type_floor=bool(barrier_cfg.get("require_fleet_type_floor", True)),
+            roster_gap_conservative_hold=bool(
+                barrier_cfg.get("roster_gap_conservative_hold", True)
+            ),
+        )
+        return DispatchBarrierGuardService(config)
 
     def _bootstrap_calibration(self) -> CalibrationArtifacts:
         existing_policy = self._ledger.get_active_policy()
@@ -252,6 +273,114 @@ class FarmMachineryDispatchPipeline:
             "quarantined_orders": [item.to_dict() for item in batch.quarantined_orders],
         }
 
+    # ------------------------------------------------------------------
+    # 禁入/解封事件接入（同一份通知重试只生效一次）
+    # ------------------------------------------------------------------
+    def submit_barrier_notice(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """登记人工禁入通知；notification_id 唯一，重复重试幂等返回。"""
+        notification_id = str(payload.get("notification_id") or "").strip()
+        crew_id = str(payload.get("crew_id") or "").strip()
+        if not notification_id or not crew_id:
+            raise ValueError("notification_id and crew_id are required for barrier notice")
+        effective_at = self._resolve_event_time(payload.get("effective_at"))
+        applied_at = self._resolve_event_time(payload.get("applied_at"))
+        raw_prob = payload.get("calibrated_noshow_prob")
+        notification = BarrierNotification(
+            notification_id=notification_id,
+            crew_id=crew_id,
+            source=str(payload.get("source") or BARRIER_SOURCE_MANUAL_NOTICE),
+            reason=str(payload.get("reason") or "人工下发高危爽约禁入通知"),
+            calibrated_noshow_prob=None if raw_prob is None else float(raw_prob),
+            source_order_id=(
+                None
+                if payload.get("source_order_id") is None
+                else str(payload.get("source_order_id"))
+            ),
+            effective_at=effective_at,
+            applied_at=applied_at,
+        )
+        stored, duplicated = self._ledger.insert_barrier_notification(notification)
+        return {
+            "notification_id": stored.notification_id,
+            "crew_id": stored.crew_id,
+            "duplicated": duplicated,
+            "already_effective": stored.effective_at <= applied_at,
+            "record": stored.to_dict(),
+        }
+
+    def submit_reinstatement(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """登记解封记录；时间戳晚于最新禁人才恢复资格，旧解封幂等且不恢复。"""
+        reinstatement_id = str(payload.get("reinstatement_id") or "").strip()
+        crew_id = str(payload.get("crew_id") or "").strip()
+        if not reinstatement_id or not crew_id:
+            raise ValueError("reinstatement_id and crew_id are required")
+        effective_at = self._resolve_event_time(payload.get("effective_at"))
+        applied_at = self._resolve_event_time(payload.get("applied_at"))
+
+        active_barriers = self._barrier_guard.resolve_active_barriers(
+            notifications=self._ledger.list_barrier_notifications(crew_id),
+            reinstatements=self._ledger.list_reinstatements(crew_id),
+            decided_at=applied_at,
+        )
+        current_barrier = active_barriers.get(crew_id)
+        # 仅当解封生效时间严格晚于当前禁人生效时间才真正恢复资格
+        restores = (
+            current_barrier is not None and effective_at > current_barrier.effective_at
+        )
+        record = ReinstatementRecord(
+            reinstatement_id=reinstatement_id,
+            crew_id=crew_id,
+            reason=str(payload.get("reason") or "申诉通过，恢复派单资格"),
+            effective_at=effective_at,
+            applied_at=applied_at,
+            restored_eligibility=restores,
+        )
+        stored, duplicated = self._ledger.insert_reinstatement(record)
+        return {
+            "reinstatement_id": stored.reinstatement_id,
+            "crew_id": stored.crew_id,
+            "duplicated": duplicated,
+            "already_effective": stored.restored_eligibility,
+            "restored_eligibility": stored.restored_eligibility,
+            "record": stored.to_dict(),
+        }
+
+    def query_crew_eligibility(
+        self,
+        crew_ids: Sequence[str],
+        decided_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        """跨重启从 SQLite 恢复禁入/解封事件并裁定机队当前资格。"""
+        moment = decided_at or datetime.now(timezone.utc)
+        notices = self._ledger.list_barrier_notifications()
+        reinstatements = self._ledger.list_reinstatements()
+        active = self._barrier_guard.resolve_active_barriers(
+            notifications=notices,
+            reinstatements=reinstatements,
+            decided_at=moment,
+        )
+        result = []
+        for crew_id in sorted(set(crew_ids)):
+            notice = active.get(crew_id)
+            result.append(
+                {
+                    "crew_id": crew_id,
+                    "eligibility": "blocked" if notice else "eligible",
+                    "barrier_notification_id": notice.notification_id if notice else None,
+                    "effective_at": notice.effective_at.isoformat() if notice else None,
+                }
+            )
+        return {"decided_at": moment.isoformat(), "verdicts": result}
+
+    @staticmethod
+    def _resolve_event_time(raw_value: Any) -> datetime:
+        from farm_machinery_rerank.harvest_task_intake.service import parse_iso_timestamp
+
+        if raw_value in (None, ""):
+            return datetime.now(timezone.utc)
+        moment = parse_iso_timestamp(raw_value)
+        return moment
+
     def run_dispatch(
         self,
         payload: dict[str, Any],
@@ -275,6 +404,31 @@ class FarmMachineryDispatchPipeline:
             route_estimates=route_batch.estimates,
             artifacts=self._calibration_artifacts,
         )
+
+        # ---- M8 禁入处置：校准高危自动禁入 + 历史禁入/解封事件 + 共用机手连坐 ----
+        decided_at = intake_batch.dispatch_time
+        auto_notices = self._barrier_guard.build_high_risk_notifications(
+            orders=intake_batch.valid_orders,
+            predictions=noshow_batch.predictions,
+            decided_at=decided_at,
+            calibration_version=self._calibration_artifacts.calibration_version,
+        )
+        # 自动禁入通知幂等落库（同批次/跨批次重试只生效一次）
+        for notice in auto_notices:
+            self._ledger.insert_barrier_notification(notice)
+
+        all_notices = self._ledger.list_barrier_notifications()
+        all_reinstatements = self._ledger.list_reinstatements()
+        roster = parse_operator_roster(payload.get("operator_roster"))
+        barrier_report: DispatchBarrierReport = self._barrier_guard.adjudicate(
+            orders=intake_batch.valid_orders,
+            notifications=all_notices,
+            reinstatements=all_reinstatements,
+            roster=roster,
+            decided_at=decided_at,
+            fleet_type_floor=self._fleet_reranker_config_floor(),
+        )
+
         ranking_batch = self._ranker.rank_candidates(
             orders=intake_batch.valid_orders,
             route_estimates=route_batch.estimates,
@@ -282,6 +436,24 @@ class FarmMachineryDispatchPipeline:
             dispatch_time=intake_batch.dispatch_time,
             window_version=self._settings.window_version,
             calibration_hash=self._calibration_artifacts.parameter_hash,
+            blocked_order_ids=barrier_report.blocked_order_ids,
+        )
+        # 用精排后实际可发车订单（已剔除 OOD）重算齐套缺口，回执反映真实缺口
+        eligible_order_id_set = frozenset(ranking_batch.eligible_order_ids)
+        eligible_orders = [
+            order
+            for order in intake_batch.valid_orders
+            if order.order_id in eligible_order_id_set
+        ]
+        barrier_report = self._barrier_guard.refine_fleet_completeness(
+            report=barrier_report,
+            eligible_orders=eligible_orders,
+        )
+        # 精排状态码：禁入/齐套性回执优先于精排内部状态
+        effective_status_code = self._compose_status_code(
+            ranking_status=ranking_batch.status_code,
+            barrier_report=barrier_report,
+            accepted_count=intake_batch.summary.accepted_count,
         )
         cache_context = RerankCacheContext(
             code_version=self._settings.code_version,
@@ -321,7 +493,7 @@ class FarmMachineryDispatchPipeline:
 
         response_snapshot: dict[str, Any] = {
             "batch_id": intake_batch.batch_id,
-            "status_code": ranking_batch.status_code,
+            "status_code": effective_status_code,
             "version_lineage": {
                 "window_version": self._settings.window_version,
                 "calibration_version": self._calibration_artifacts.calibration_version,
@@ -336,6 +508,12 @@ class FarmMachineryDispatchPipeline:
             "calibration": self._calibration_artifacts.to_dict(),
             "ood_rejected_order_ids": list(ranking_batch.excluded_ood_order_ids),
             "ranking_metrics": ranking_batch.metrics.to_dict(),
+            "barrier_guard": barrier_report.to_dict(),
+            "dispatch_receipt": self._build_dispatch_receipt(
+                barrier_report=barrier_report,
+                fleet_result=None,
+                status_code=effective_status_code,
+            ),
             "fleet_mix": fleet_result.to_dict(),
             "county_balance": quota_report.to_dict(),
         }
@@ -347,13 +525,67 @@ class FarmMachineryDispatchPipeline:
                 fleet_result=fleet_result,
                 quota_report=quota_report,
                 policy_hash=self._settings.policy_hash,
-                status_code=ranking_batch.status_code,
+                status_code=effective_status_code,
                 ood_rejected_count=noshow_batch.ood_rejected_count,
                 full_snapshot=response_snapshot,
+                barrier_report=barrier_report,
             )
             response_snapshot["ledger_entry"] = ledger_entry.to_dict()
+            # 回执在拿到实际重排结果后补齐发车明细
+            response_snapshot["dispatch_receipt"] = self._build_dispatch_receipt(
+                barrier_report=barrier_report,
+                fleet_result=fleet_result,
+                status_code=effective_status_code,
+            )
 
         return response_snapshot
+
+    def _fleet_reranker_config_floor(self) -> dict[str, int]:
+        mix_cfg = self._settings.policy_data["fleet_mix"]
+        return {str(k): int(v) for k, v in mix_cfg.get("min_type_floor", {}).items()}
+
+    @staticmethod
+    def _compose_status_code(
+        ranking_status: str,
+        barrier_report: DispatchBarrierReport,
+        accepted_count: int,
+    ) -> str:
+        if accepted_count == 0:
+            return "EMPTY_CANDIDATES"
+        if ranking_status == "ALL_BARRIER_BLOCKED" or barrier_report.dispatch_decision == "hold_all":
+            return "ALL_BARRIER_BLOCKED"
+        if ranking_status == "ALL_OOD_REJECTED":
+            return "ALL_OOD_REJECTED"
+        if not barrier_report.fleet_complete:
+            return "INCOMPLETE_FLEET"
+        return ranking_status
+
+    @staticmethod
+    def _build_dispatch_receipt(
+        barrier_report: DispatchBarrierReport,
+        fleet_result: FleetMixResult | None,
+        status_code: str,
+    ) -> dict[str, Any]:
+        """派单回执：调度照此安排发车，写清实际停派范围与齐套缺口。"""
+        dispatched_order_ids = (
+            [item.order_id for item in fleet_result.items] if fleet_result is not None else []
+        )
+        return {
+            "status_code": status_code,
+            "dispatch_decision": barrier_report.dispatch_decision,
+            "fleet_complete": barrier_report.fleet_complete,
+            "dispatched_order_ids": dispatched_order_ids,
+            "blocked_order_ids": list(barrier_report.blocked_order_ids),
+            "blocked_crew_ids": list(barrier_report.blocked_crew_ids),
+            "roster_gap_crew_ids": list(barrier_report.roster_gap_crew_ids),
+            "fleet_type_required": dict(barrier_report.fleet_type_required),
+            "fleet_type_available": dict(barrier_report.fleet_type_available),
+            "fleet_type_gap": dict(barrier_report.fleet_type_gap),
+            "gap_detail": [
+                f"机型 {machine_type} 补位后仍缺 {gap} 台，不能按齐套发车"
+                for machine_type, gap in sorted(barrier_report.fleet_type_gap.items())
+            ],
+        }
 
     def run_dispatch_file(
         self,

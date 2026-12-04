@@ -50,6 +50,9 @@ class DispatchRunLedgerEntry:
     total_slots_budget: int
     total_subsidy_mu_budget: str
     created_at: str
+    barrier_blocked_count: int = 0
+    dispatch_decision: str = "full_fleet"
+    fleet_complete: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -71,6 +74,9 @@ class DispatchRunLedgerEntry:
             "total_slots_budget": self.total_slots_budget,
             "total_subsidy_mu_budget": self.total_subsidy_mu_budget,
             "created_at": self.created_at,
+            "barrier_blocked_count": self.barrier_blocked_count,
+            "dispatch_decision": self.dispatch_decision,
+            "fleet_complete": self.fleet_complete,
         }
 
 

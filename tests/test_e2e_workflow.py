@@ -48,13 +48,21 @@ class TestEndToEndWorkflow(unittest.TestCase):
         result = self.pipeline.run_dispatch_file(
             input_path=self.project_root / "sample_data" / "dirty_dispatch_batch.json",
         )
-        self.assertEqual(result["status_code"], "OK")
+        # 唯一合法单为收割机，烘干车/运粮车配比无法满足，回执裁定为不齐套
+        self.assertEqual(result["status_code"], "INCOMPLETE_FLEET")
         self.assertEqual(result["intake"]["quarantined_count"], 3)
         self.assertEqual(result["intake"]["accepted_count"], 2)
         self.assertEqual(result["ood_rejected_order_ids"], ["DIRTY-004-OOD"])
         self.assertEqual(len(result["fleet_mix"]["items"]), 1)
         self.assertEqual(result["fleet_mix"]["items"][0]["order_id"], "DIRTY-005-VALID")
         self.assertEqual(result["ranking_metrics"]["status_code"], "NO_POSITIVE_LABELS")
+        receipt = result["dispatch_receipt"]
+        self.assertFalse(receipt["fleet_complete"])
+        self.assertEqual(receipt["fleet_type_gap"]["grain_dryer"], 1)
+        self.assertEqual(receipt["fleet_type_gap"]["grain_hauler"], 1)
+        self.assertEqual(
+            result["ledger_entry"]["dispatch_decision"], "incomplete_fleet"
+        )
 
     def test_e2e_policy_version_propagation_invalidates_cache_and_survives_restart(self) -> None:
         normal_file = self.project_root / "sample_data" / "wheat_harvest_requests.json"

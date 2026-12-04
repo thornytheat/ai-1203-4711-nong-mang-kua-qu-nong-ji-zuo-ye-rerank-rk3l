@@ -90,8 +90,10 @@ class CropWindowRankerService:
         channel_scale_multipliers: tuple[float, float, float] = (1.0, 1.0, 1.0),
         enable_ips: bool = True,
         eval_top_k: int = 5,
+        blocked_order_ids: Sequence[str] | None = None,
     ) -> RankingBatchResult:
         """Fuses heterogeneous channels via rank-percentile + RRF and applies IPS position debiasing."""
+        barrier_blocked = frozenset(blocked_order_ids or ())
         if not orders:
             empty_metrics = self.evaluate_ranking_metrics([], {}, top_k=eval_top_k)
             return RankingBatchResult(
@@ -101,14 +103,35 @@ class CropWindowRankerService:
                 ranked_candidates=(),
                 excluded_ood_order_ids=(),
                 metrics=empty_metrics,
+                blocked_order_ids=tuple(sorted(barrier_blocked)),
+                eligible_order_ids=(),
             )
 
         route_map = {item.order_id: item for item in route_estimates}
         pred_map = {item.order_id: item for item in noshow_predictions}
 
+        # 禁入处置在精排前生效：高危爽约/连坐停派单不参与排序
+        orders_after_barrier = [
+            order for order in orders if order.order_id not in barrier_blocked
+        ]
+        if not orders_after_barrier:
+            empty_metrics = self.evaluate_ranking_metrics([], {}, top_k=eval_top_k)
+            return RankingBatchResult(
+                status_code="ALL_BARRIER_BLOCKED",
+                window_version=window_version,
+                calibration_hash=calibration_hash,
+                ranked_candidates=(),
+                excluded_ood_order_ids=(),
+                metrics=empty_metrics,
+                blocked_order_ids=tuple(
+                    sorted(order.order_id for order in orders if order.order_id in barrier_blocked)
+                ),
+                eligible_order_ids=(),
+            )
+
         eligible_orders: list[HarvestOrderRecord] = []
         excluded_ood: list[str] = []
-        for order in orders:
+        for order in orders_after_barrier:
             pred = pred_map[order.order_id]
             if pred.ood_rejected:
                 excluded_ood.append(order.order_id)
@@ -124,6 +147,8 @@ class CropWindowRankerService:
                 ranked_candidates=(),
                 excluded_ood_order_ids=tuple(excluded_ood),
                 metrics=empty_metrics,
+                blocked_order_ids=tuple(sorted(barrier_blocked)),
+                eligible_order_ids=(),
             )
 
         urg_mult, eco_mult, rel_mult = channel_scale_multipliers
@@ -221,6 +246,10 @@ class CropWindowRankerService:
             ranked_candidates=tuple(ranked_items),
             excluded_ood_order_ids=tuple(excluded_ood),
             metrics=metrics,
+            blocked_order_ids=tuple(
+                sorted(order.order_id for order in orders if order.order_id in barrier_blocked)
+            ),
+            eligible_order_ids=tuple(order.order_id for order in eligible_orders),
         )
 
     def evaluate_ranking_metrics(

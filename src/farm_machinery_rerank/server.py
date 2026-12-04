@@ -16,6 +16,8 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/dispatch/rank", "summary": "执行全链路精排、机型多样性重排、配额守恒与台账落库"},
     {"method": "POST", "path": "/api/v1/dispatch/calibrate", "summary": "按历史窗口重新拟合爽约校准温度并写入版本表"},
     {"method": "POST", "path": "/api/v1/policy/update", "summary": "更新成熟窗/校准/策略版本并触发下游缓存失效"},
+    {"method": "POST", "path": "/api/v1/barrier/notice", "summary": "登记高危爽约禁入通知（notification_id 幂等）"},
+    {"method": "POST", "path": "/api/v1/barrier/reinstate", "summary": "登记解封记录并按生效时间裁决是否恢复资格"},
     {"method": "GET", "path": "/api/v1/dispatch/ledger", "summary": "查询 SQLite WAL 派单台账与激活版本状态"},
     {"method": "POST", "path": "/api/v1/dispatch/export", "summary": "原子导出指定派单批次 JSON 快照"},
 )
@@ -161,6 +163,16 @@ class DispatchRequestHandler(BaseHTTPRequestHandler):
                         else None
                     ),
                 )
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if path == "/api/v1/barrier/notice":
+                result = pipeline.submit_barrier_notice(payload)
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if path == "/api/v1/barrier/reinstate":
+                result = pipeline.submit_reinstatement(payload)
                 self._send_json(HTTPStatus.OK, result)
                 return
 

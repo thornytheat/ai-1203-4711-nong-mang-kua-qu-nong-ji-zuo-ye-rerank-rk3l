@@ -10,6 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from farm_machinery_rerank.county_balance_guard.contracts import QuotaBalanceReport
+from farm_machinery_rerank.dispatch_barrier_guard.contracts import (
+    BarrierNotification,
+    DispatchBarrierReport,
+    ReinstatementRecord,
+)
 from farm_machinery_rerank.fleet_mix_reranker.contracts import FleetMixResult
 from farm_machinery_rerank.harvest_task_intake.contracts import IntakeSummary
 from farm_machinery_rerank.noshow_calibrator.contracts import CalibrationArtifacts
@@ -85,6 +90,33 @@ CREATE TABLE IF NOT EXISTS township_allocations (
     rebalance_action TEXT NOT NULL,
     FOREIGN KEY (run_id) REFERENCES dispatch_batches(run_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS barrier_notifications (
+    notice_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    notification_id TEXT NOT NULL UNIQUE,
+    crew_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    calibrated_noshow_prob REAL,
+    source_order_id TEXT,
+    effective_at TEXT NOT NULL,
+    applied_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reinstatement_records (
+    reinstatement_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reinstatement_id TEXT NOT NULL UNIQUE,
+    crew_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    effective_at TEXT NOT NULL,
+    applied_at TEXT NOT NULL,
+    restored_eligibility INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_barrier_crew_effective
+    ON barrier_notifications(crew_id, effective_at);
+CREATE INDEX IF NOT EXISTS idx_reinstatement_crew_effective
+    ON reinstatement_records(crew_id, effective_at);
 """
 
 
@@ -120,8 +152,28 @@ class TractorDispatchLogService:
             mode_row = conn.execute("PRAGMA journal_mode = WAL;").fetchone()
             conn.execute("PRAGMA synchronous = NORMAL;")
             conn.executescript(SCHEMA_SQL)
+            self._migrate_dispatch_batch_columns(conn)
             conn.commit()
             return str(mode_row[0]).lower() if mode_row else "unknown"
+
+    def _migrate_dispatch_batch_columns(self, conn: sqlite3.Connection) -> None:
+        """轻量 additive 迁移：为旧台账补挂禁入处置回执列。"""
+        existing_columns = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(dispatch_batches);").fetchall()
+        }
+        if "barrier_blocked_count" not in existing_columns:
+            conn.execute(
+                "ALTER TABLE dispatch_batches ADD COLUMN barrier_blocked_count INTEGER NOT NULL DEFAULT 0;"
+            )
+        if "dispatch_decision" not in existing_columns:
+            conn.execute(
+                "ALTER TABLE dispatch_batches ADD COLUMN dispatch_decision TEXT NOT NULL DEFAULT 'full_fleet';"
+            )
+        if "fleet_complete" not in existing_columns:
+            conn.execute(
+                "ALTER TABLE dispatch_batches ADD COLUMN fleet_complete INTEGER NOT NULL DEFAULT 1;"
+            )
 
     def register_active_policy(
         self,
@@ -207,9 +259,13 @@ class TractorDispatchLogService:
         status_code: str,
         ood_rejected_count: int,
         full_snapshot: dict[str, Any],
+        barrier_report: DispatchBarrierReport | None = None,
     ) -> DispatchRunLedgerEntry:
         now_iso = utc_now_iso()
         snapshot_text = json.dumps(full_snapshot, ensure_ascii=False, sort_keys=True)
+        barrier_blocked_count = len(barrier_report.blocked_orders) if barrier_report else 0
+        dispatch_decision = barrier_report.dispatch_decision if barrier_report else "full_fleet"
+        fleet_complete = 1 if (barrier_report is None or barrier_report.fleet_complete) else 0
         with self._connect() as conn:
             cursor = conn.execute(
                 """
@@ -218,8 +274,9 @@ class TractorDispatchLogService:
                     calibration_hash, policy_hash, cache_key, cache_hit,
                     cache_invalidation_reason, accepted_count, quarantined_count,
                     ood_rejected_count, dispatched_count, total_area_mu,
-                    total_slots_budget, total_subsidy_mu_budget, snapshot_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    total_slots_budget, total_subsidy_mu_budget, snapshot_json, created_at,
+                    barrier_blocked_count, dispatch_decision, fleet_complete
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     intake_summary.batch_id,
@@ -240,6 +297,9 @@ class TractorDispatchLogService:
                     str(quota_report.total_subsidy_mu_budget),
                     snapshot_text,
                     now_iso,
+                    barrier_blocked_count,
+                    dispatch_decision,
+                    fleet_complete,
                 ),
             )
             run_id = int(cursor.lastrowid)
@@ -312,6 +372,9 @@ class TractorDispatchLogService:
             total_slots_budget=quota_report.total_slots_budget,
             total_subsidy_mu_budget=str(quota_report.total_subsidy_mu_budget),
             created_at=now_iso,
+            barrier_blocked_count=barrier_blocked_count,
+            dispatch_decision=dispatch_decision,
+            fleet_complete=bool(fleet_complete),
         )
 
     def list_runs(self, limit: int = 20) -> LedgerQuerySummary:
@@ -324,7 +387,8 @@ class TractorDispatchLogService:
                        calibration_hash, policy_hash, cache_key, cache_hit,
                        cache_invalidation_reason, accepted_count, quarantined_count,
                        ood_rejected_count, dispatched_count, total_area_mu,
-                       total_slots_budget, total_subsidy_mu_budget, created_at
+                       total_slots_budget, total_subsidy_mu_budget, created_at,
+                       barrier_blocked_count, dispatch_decision, fleet_complete
                 FROM dispatch_batches
                 ORDER BY run_id DESC
                 LIMIT ?
@@ -352,6 +416,9 @@ class TractorDispatchLogService:
                 total_slots_budget=int(row["total_slots_budget"]),
                 total_subsidy_mu_budget=str(row["total_subsidy_mu_budget"]),
                 created_at=str(row["created_at"]),
+                barrier_blocked_count=int(row["barrier_blocked_count"]),
+                dispatch_decision=str(row["dispatch_decision"]),
+                fleet_complete=bool(row["fleet_complete"]),
             )
             for row in rows
         )
@@ -371,6 +438,153 @@ class TractorDispatchLogService:
         if row is None:
             return None
         return json.loads(str(row["snapshot_json"]))
+
+    # ------------------------------------------------------------------
+    # 禁入/解封事件持久化（同一份通知重试只生效一次）
+    # ------------------------------------------------------------------
+    def insert_barrier_notification(
+        self,
+        notification: BarrierNotification,
+    ) -> tuple[BarrierNotification, bool]:
+        """幂等写入禁入通知；notification_id 冲突时返回既有记录与 duplicated=True。"""
+        existing = self.get_barrier_notification(notification.notification_id)
+        if existing is not None:
+            return existing, True
+        with self._connect() as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO barrier_notifications (
+                        notification_id, crew_id, source, reason,
+                        calibrated_noshow_prob, source_order_id, effective_at, applied_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        notification.notification_id,
+                        notification.crew_id,
+                        notification.source,
+                        notification.reason,
+                        notification.calibrated_noshow_prob,
+                        notification.source_order_id,
+                        notification.effective_at.isoformat(),
+                        notification.applied_at.isoformat(),
+                    ),
+                )
+                conn.commit()
+            except sqlite3.IntegrityError:
+                # 并发下的重试：唯一约束兜底，回退为幂等读取
+                conn.rollback()
+                existing = self.get_barrier_notification(notification.notification_id)
+                assert existing is not None
+                return existing, True
+        return notification, False
+
+    def get_barrier_notification(self, notification_id: str) -> BarrierNotification | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM barrier_notifications WHERE notification_id = ?;",
+                (notification_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_barrier_notification(row)
+
+    def list_barrier_notifications(self, crew_id: str | None = None) -> tuple[BarrierNotification, ...]:
+        with self._connect() as conn:
+            if crew_id is None:
+                rows = conn.execute(
+                    "SELECT * FROM barrier_notifications ORDER BY effective_at, notice_id;"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM barrier_notifications WHERE crew_id = ? ORDER BY effective_at, notice_id;",
+                    (crew_id,),
+                ).fetchall()
+        return tuple(self._row_to_barrier_notification(row) for row in rows)
+
+    def insert_reinstatement(
+        self,
+        record: ReinstatementRecord,
+    ) -> tuple[ReinstatementRecord, bool]:
+        """幂等写入解封记录；reinstatement_id 冲突时返回既有记录与 duplicated=True。"""
+        existing = self.get_reinstatement(record.reinstatement_id)
+        if existing is not None:
+            return existing, True
+        with self._connect() as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO reinstatement_records (
+                        reinstatement_id, crew_id, reason, effective_at,
+                        applied_at, restored_eligibility
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record.reinstatement_id,
+                        record.crew_id,
+                        record.reason,
+                        record.effective_at.isoformat(),
+                        record.applied_at.isoformat(),
+                        1 if record.restored_eligibility else 0,
+                    ),
+                )
+                conn.commit()
+            except sqlite3.IntegrityError:
+                conn.rollback()
+                existing_row = self.get_reinstatement(record.reinstatement_id)
+                assert existing_row is not None
+                return existing_row, True
+        return record, False
+
+    def get_reinstatement(self, reinstatement_id: str) -> ReinstatementRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM reinstatement_records WHERE reinstatement_id = ?;",
+                (reinstatement_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_reinstatement(row)
+
+    def list_reinstatements(self, crew_id: str | None = None) -> tuple[ReinstatementRecord, ...]:
+        with self._connect() as conn:
+            if crew_id is None:
+                rows = conn.execute(
+                    "SELECT * FROM reinstatement_records ORDER BY effective_at, reinstatement_row_id;"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM reinstatement_records WHERE crew_id = ? ORDER BY effective_at, reinstatement_row_id;",
+                    (crew_id,),
+                ).fetchall()
+        return tuple(self._row_to_reinstatement(row) for row in rows)
+
+    @staticmethod
+    def _row_to_barrier_notification(row: sqlite3.Row) -> BarrierNotification:
+        raw_prob = row["calibrated_noshow_prob"]
+        return BarrierNotification(
+            notification_id=str(row["notification_id"]),
+            crew_id=str(row["crew_id"]),
+            source=str(row["source"]),
+            reason=str(row["reason"]),
+            calibrated_noshow_prob=None if raw_prob is None else float(raw_prob),
+            source_order_id=(
+                None if row["source_order_id"] is None else str(row["source_order_id"])
+            ),
+            effective_at=datetime.fromisoformat(str(row["effective_at"])),
+            applied_at=datetime.fromisoformat(str(row["applied_at"])),
+        )
+
+    @staticmethod
+    def _row_to_reinstatement(row: sqlite3.Row) -> ReinstatementRecord:
+        return ReinstatementRecord(
+            reinstatement_id=str(row["reinstatement_id"]),
+            crew_id=str(row["crew_id"]),
+            reason=str(row["reason"]),
+            effective_at=datetime.fromisoformat(str(row["effective_at"])),
+            applied_at=datetime.fromisoformat(str(row["applied_at"])),
+            restored_eligibility=bool(row["restored_eligibility"]),
+        )
 
     def export_run_atomic_json(
         self,

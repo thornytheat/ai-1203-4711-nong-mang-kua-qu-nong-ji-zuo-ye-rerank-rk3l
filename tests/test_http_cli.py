@@ -101,6 +101,48 @@ class TestHttpAndCli(unittest.TestCase):
         self.assertEqual(status_code, 404)
         self.assertEqual(body["error"], "route_not_found")
 
+    def test_http_barrier_notice_idempotent_and_reinstate_flow(self) -> None:
+        routes_status, routes = self._request_json("GET", "/routes")
+        self.assertEqual(routes_status, 200)
+        route_paths = {item["path"] for item in routes["routes"]}
+        self.assertIn("/api/v1/barrier/notice", route_paths)
+        self.assertIn("/api/v1/barrier/reinstate", route_paths)
+
+        notice_body = {
+            "notification_id": "HTTP-NOTICE-1",
+            "crew_id": "CREW-DR-202",
+            "reason": "HTTP 人工禁入",
+            "effective_at": "2026-06-05T06:00:00+08:00",
+        }
+        status_first, first = self._request_json("POST", "/api/v1/barrier/notice", notice_body)
+        status_retry, retry = self._request_json("POST", "/api/v1/barrier/notice", notice_body)
+        self.assertEqual(status_first, 200)
+        self.assertEqual(status_retry, 200)
+        self.assertFalse(first["duplicated"])
+        self.assertTrue(retry["duplicated"])
+
+        # 旧解封不恢复资格
+        stale_status, stale = self._request_json(
+            "POST",
+            "/api/v1/barrier/reinstate",
+            {
+                "reinstatement_id": "HTTP-REINSTATE-OLD",
+                "crew_id": "CREW-DR-202",
+                "effective_at": "2026-06-04T06:00:00+08:00",
+            },
+        )
+        self.assertEqual(stale_status, 200)
+        self.assertFalse(stale["restored_eligibility"])
+
+    def test_http_barrier_notice_requires_crew_id(self) -> None:
+        status_code, body = self._request_json(
+            "POST",
+            "/api/v1/barrier/notice",
+            {"notification_id": "HTTP-BAD-1"},
+        )
+        self.assertEqual(status_code, 400)
+        self.assertEqual(body["error"], "validation_error")
+
     def test_cli_rank_normal_and_dirty_data_commands(self) -> None:
         cli_db = self.tmp_path / "cli_ledger.sqlite3"
         export_json = self.tmp_path / "cli_export.json"
